@@ -1,0 +1,24 @@
+lora_filtro_node:
+  ros__parameters:
+    centro_deg: 180.0
+    meia_largura_deg: 90.0
+    dist_min: 0.05
+
+lora_bridge_node:
+  ros__parameters:
+    pi_ip: "192.168.1.124"
+    pi_port: 5005
+    teleop_rate: 20.0
+    cmd_timeout: 0.3
+    deadzone_linear: 0.05
+    deadzone_angular: 0.1
+
+lora_mapa_node:
+  ros__parameters:
+    resolucao: 0.02
+    tamanho: 300
+    scan_step: 1
+    dist_min: 0.05
+    dist_max: 3.8
+    centralizar_origem: true
+    arquivo_saida: "mapa_metrico.png"
