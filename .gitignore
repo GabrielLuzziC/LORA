@@ -2,6 +2,7 @@
 build/
 install/
 log/
+backup/
 
 # Python
 __pycache__/
