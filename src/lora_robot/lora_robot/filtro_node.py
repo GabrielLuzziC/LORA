@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Nó ROS 2: lora_filtro
-Assina /scan publicado pelo driver oficial ldlidar_sl_ros2 e republica
-em /scan_front apenas o setor frontal (padrao 180 graus).
+lora_filtro_node: recebe o /scan do driver ldlidar_sl_ros2 e republica em /scan_front só o
+setor da frente (180° por padrão).
 
-Usa NaN (padrao ROS REP-117 para feixes mascarados/fora do campo de visao)
-para que algoritmos de SLAM (Cartographer / SLAM Toolbox) NAO apaguem paredes
-ja mapeadas atras do robo como se fossem espaco livre infinito.
+Os feixes de fora do setor viram NaN, que significa "sem medida". Assim o
+Cartographer ignora esses feixes, em vez de tratá-los como espaço livre e apagar paredes já
+mapeadas atrás do robô.
 """
 
 import math
@@ -19,10 +18,15 @@ MASCARADO = float("nan")
 
 
 def filtrar_frontal(ranges, angle_min, angle_inc, centro_rad, meia_rad, dist_min=0.05):
+    """
+    Mantém os feixes a até meia_rad de centro_rad e com distância válida (>= dist_min);
+    os outros viram NaN. Retorna (distâncias, lista de True/False de quais foram mantidos).
+    """
     novos = []
     mantidos = []
     for i, r in enumerate(ranges):
         ang = angle_min + i * angle_inc
+        # diferença de ângulo até o centro, em (-pi, pi]
         d = math.atan2(math.sin(ang - centro_rad), math.cos(ang - centro_rad))
         dentro = abs(d) <= meia_rad
         if dentro and math.isfinite(r) and r >= dist_min:
@@ -45,7 +49,9 @@ class LoraFiltroNode(Node):
         self.pub = self.create_publisher(LaserScan, "/scan_front", 10)
         self.sub = self.create_subscription(LaserScan, "/scan", self.cb, qos_profile_sensor_data)
 
-        self.get_logger().info("Filtro ativo: /scan -> /scan_front (180 graus frontais com mascara NaN REP-117)")
+        self.get_logger().info(
+            f"Filtro ativo: /scan -> /scan_front ({2 * self.get_parameter('meia_largura_deg').value:.0f} graus"
+            f" centrados em {self.get_parameter('centro_deg').value:.0f}, fora do setor = NaN)")
 
     def cb(self, msg: LaserScan):
         centro = math.radians(self.get_parameter("centro_deg").value)
@@ -61,8 +67,8 @@ class LoraFiltroNode(Node):
         out.angle_min = msg.angle_min
         out.angle_max = msg.angle_max
         out.angle_increment = msg.angle_increment
-        # Zera time_increment pois o driver ldlidar estampa header.stamp no FIM da volta;
-        # manter time_increment > 0 empurra os feixes +166ms para o futuro em relacao ao /tf
+        # time_increment = 0: o driver carimba o header.stamp no FIM da volta. Com time_increment > 0,
+        # os feixes ficariam até 166 ms (uma volta a 6 Hz) no futuro em relação à TF.
         out.time_increment = 0.0
         out.scan_time = msg.scan_time
         out.range_min = max(msg.range_min, dmin)

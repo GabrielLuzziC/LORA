@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
+"""
+Mapeamento com Cartographer: bringup + cartographer_node + occupancy grid (/map) + RViz2.
+
+Uso: ros2 launch lora_robot cartographer.launch.py pi_ip:=<ip do Pi> [use_rviz:=false]
+Salvar o mapa ANTES de fechar:
+  ros2 run nav2_map_server map_saver_cli -f ~/lora_ws/mapa_x --ros-args -p map_subscribe_transient_local:=false
+"""
 import os
-from ament_index_python.packages import get_package_share_directory, get_package_prefix
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition
@@ -36,119 +44,56 @@ def _get_clean_gui_env():
 
 
 def generate_launch_description():
-    pkg_lora_robot = get_package_share_directory('lora_robot')
-    cartographer_config_dir = os.path.join(pkg_lora_robot, 'config')
-    default_rviz_config = os.path.join(pkg_lora_robot, 'config', 'lora_slam.rviz')
-
-    # Auto-detecta o nome do executável de occupancy grid do cartographer_ros no ROS 2 Humble
-    occ_grid_exec = 'cartographer_occupancy_grid_node'
-    try:
-        carto_prefix = get_package_prefix('cartographer_ros')
-        cand_1 = os.path.join(carto_prefix, 'lib', 'cartographer_ros', 'cartographer_occupancy_grid_node')
-        cand_2 = os.path.join(carto_prefix, 'lib', 'cartographer_ros', 'occupancy_grid_node')
-        if not os.path.exists(cand_1) and os.path.exists(cand_2):
-            occ_grid_exec = 'occupancy_grid_node'
-    except Exception:
-        pass
-
-    # Argumentos
-    pi_ip_arg = DeclareLaunchArgument(
-        'pi_ip',
-        default_value='192.168.1.133',
-        description='Endereco IP do Raspberry Pi'
-    )
-
-    auto_socat_arg = DeclareLaunchArgument(
-        'auto_socat',
-        default_value='true',
-        description='Se True e /tmp/ttyLiDAR nao existir, abre o socat automaticamente'
-    )
-
-    use_rviz_arg = DeclareLaunchArgument(
-        'use_rviz',
-        default_value='true',
-        description='Se True, abre o RViz2 pre-configurado'
-    )
-
-    scan_topic_arg = DeclareLaunchArgument(
-        'scan_topic',
-        default_value='/scan_front',
-        description='Topico LaserScan usado pelo Cartographer (/scan_front ou /scan)'
-    )
-
-    resolution_arg = DeclareLaunchArgument(
-        'resolution',
-        default_value='0.03',
-        description='Resolucao da celula do mapa em metros (padrao 0.03 = 3cm)'
-    )
+    pkg = get_package_share_directory('lora_robot')
+    config_dir = os.path.join(pkg, 'config')
 
     pi_ip = LaunchConfiguration('pi_ip')
     auto_socat = LaunchConfiguration('auto_socat')
     use_rviz = LaunchConfiguration('use_rviz')
     scan_topic = LaunchConfiguration('scan_topic')
     resolution = LaunchConfiguration('resolution')
+    map_publish_period = LaunchConfiguration('map_publish_period')
 
-    # 1. Bringup Base do Robô (socat inteligente + LiDAR LD14P + Filtro 180° + Ponte /odom)
-    bringup_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(pkg_lora_robot, 'launch', 'bringup.launch.py')
-        ),
-        launch_arguments={
-            'pi_ip': pi_ip,
-            'auto_socat': auto_socat,
-            'use_map': 'false',
-        }.items()
-    )
+    # 1. Robô: LiDAR, filtro e ponte com o Pi (/scan_front, /odom, TF odom -> base_link)
+    bringup = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(pkg, 'launch', 'bringup.launch.py')),
+        launch_arguments={'pi_ip': pi_ip, 'auto_socat': auto_socat}.items())
 
-    # 2. Nó Principal do Google Cartographer (2D SLAM com Correlative Scan Matcher + Pose Graph)
-    cartographer_node = Node(
-        package='cartographer_ros',
-        executable='cartographer_node',
-        name='cartographer_node',
+    # 2. SLAM: casa os scans com o mapa e publica a TF map -> odom
+    cartographer = Node(
+        package='cartographer_ros', executable='cartographer_node', name='cartographer_node',
         output='screen',
         parameters=[{'use_sim_time': False}],
-        arguments=[
-            '-configuration_directory', cartographer_config_dir,
-            '-configuration_basename', 'lora_2d.lua',
-        ],
-        remappings=[
-            ('scan', scan_topic),
-            ('odom', '/odom'),
-        ]
-    )
+        arguments=['-configuration_directory', config_dir, '-configuration_basename', 'lora_2d.lua'],
+        remappings=[('scan', scan_topic), ('odom', '/odom')])
 
-    # 3. Conversor de Submaps do Cartographer para OccupancyGrid (/map)
-    occupancy_grid_node = Node(
-        package='cartographer_ros',
-        executable=occ_grid_exec,
-        name='cartographer_occupancy_grid_node',
-        output='screen',
+    # 3. Junta os submapas do Cartographer num OccupancyGrid (/map)
+    occupancy_grid = Node(
+        package='cartographer_ros', executable='cartographer_occupancy_grid_node',
+        name='cartographer_occupancy_grid_node', output='screen',
         parameters=[{'use_sim_time': False}],
-        arguments=[
-            '-resolution', resolution,
-            '-publish_period_sec', '0.5',
-        ]
-    )
+        arguments=['-resolution', resolution, '-publish_period_sec', map_publish_period])
 
-    # 4. Visualização no RViz2 (com ambiente limpo de bibliotecas Snap core20)
-    rviz_node = Node(
-        package='rviz2',
-        executable='rviz2',
-        name='rviz2',
-        output='screen',
+    # 4. RViz2
+    rviz = Node(
+        package='rviz2', executable='rviz2', name='rviz2', output='screen',
         env=_get_clean_gui_env(),
-        arguments=['-d', default_rviz_config],
-        condition=IfCondition(use_rviz)
-    )
+        arguments=['-d', os.path.join(config_dir, 'lora_slam.rviz')],
+        condition=IfCondition(use_rviz))
 
     return LaunchDescription([
-        pi_ip_arg,
-        auto_socat_arg,
-        use_rviz_arg,
-        scan_topic_arg,
-        resolution_arg,
-        bringup_launch,
-        cartographer_node,
-        occupancy_grid_node,
-        rviz_node,
+        DeclareLaunchArgument('pi_ip', default_value='192.168.1.23', description='IP do Raspberry Pi'),
+        DeclareLaunchArgument('auto_socat', default_value='true',
+                              description='Abre o socat do LiDAR se /tmp/ttyLiDAR não existir'),
+        DeclareLaunchArgument('use_rviz', default_value='true', description='Abre o RViz2'),
+        DeclareLaunchArgument('scan_topic', default_value='/scan_front',
+                              description='Scan usado pelo Cartographer (/scan_front ou /scan)'),
+        DeclareLaunchArgument('resolution', default_value='0.03',
+                              description='Tamanho da célula do mapa em metros'),
+        DeclareLaunchArgument('map_publish_period', default_value='0.5',
+                              description='Período (s) de publicação do /map; maior deixa o RViz2 mais leve'),
+        bringup,
+        cartographer,
+        occupancy_grid,
+        rviz,
     ])

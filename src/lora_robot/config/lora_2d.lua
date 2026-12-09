@@ -11,6 +11,9 @@ options = {
   provide_odom_frame = false,
   publish_frame_projected_to_2d = true,
   use_odometry = true,
+  -- Publica map->odom sempre com o horario atual. Sem isso, com o robo parado o
+  -- Cartographer congela o carimbo da TF e o Nav2 aborta com "extrapolation into the future" (06/12).
+  use_pose_extrapolator = true,
   use_nav_sat = false,
   use_landmarks = false,
   num_laser_scans = 1,
