@@ -22,6 +22,7 @@ import signal
 import socket
 import subprocess
 import time
+from collections import deque
 
 import RPi.GPIO as GPIO
 
@@ -191,12 +192,11 @@ def girar(agora, sentido):
 
 # =====================================================================================
 # Velocidade por roda: "V,<v_esq>,<v_dir>" (m/s, com sinal)
-# Malha aberta em cada roda: chute de arrancada e depois o PWM da tabela medida.
-# A malha fechada fica fora do Pi: o Nav2 corrige a trajetória pelo /odom e pelo LiDAR.
-# O encoder não é usado para corrigir a velocidade: a contagem por volta é instável, e
-# corrigir por ela levaria a roda para o valor errado.
+# Em cada roda: chute de arrancada, depois o PWM da tabela medida (feedforward) somado a uma
+# correção lenta pela velocidade medida no encoder (integral).
 # A inversão de sentido só acontece com a roda parada (o encoder não mede o sentido).
 # =====================================================================================
+M_POR_TICK = math.pi * 0.066 / 29.6   # m por pulso: mesma calibração do bringup (wheel_diameter, ticks_per_rev)
 
 # Pares (velocidade em m/s, PWM %) medidos no chão. Na parte baixa, a roda já em movimento
 # se mantém com menos PWM do que precisa para sair do repouso (~30 %).
@@ -210,6 +210,9 @@ PWM_CHUTE = 36.0       # % de arrancada (do repouso precisa de ~30 %)
 PWM_CHUTE_E_RE = 48.0  # % de arrancada da esquerda de ré (só sai do repouso a partir de ~45 %)
 T_CHUTE = 0.20         # s de chute
 T_PARADA = 0.20        # s sem pulso = roda parada
+JANELA_V = 0.40        # s de pulsos usados para estimar a velocidade
+KI_V = 20.0            # ganho integral: % de PWM por (m/s de erro x s)
+MAX_I_V = 10.0         # limite da correção integral (% de PWM)
 PWM_MAX_V = 75.0       # % máximo no modo velocidade
 
 
@@ -224,19 +227,27 @@ def interp_tabela(tab, v):
 
 
 class RodaVel:
-    """Uma roda no modo velocidade: sentido, chute de arrancada e PWM pela tabela."""
+    """Uma roda no modo velocidade: sentido, chute de arrancada, PWM pela tabela e correção integral."""
 
     def __init__(self, in1, in2, pwm, tab_f, tab_r, chute_f, chute_r):
         self.in1, self.in2, self.pwm = in1, in2, pwm
         self.tab = {1: tab_f, -1: tab_r}
         self.chute = {1: chute_f, -1: chute_r}
         self.dir = 0              # sentido em que a roda está andando (+1, -1 ou 0)
+        self.integral = 0.0
         self.fim_chute = 0.0
+        self.hist = deque()       # (t, pulsos) dentro da janela de velocidade
+        self.ult_ticks = None
+        self.t_mov = 0.0          # último instante em que chegou pulso novo
         self.duty = 0.0
+        self.v_med = 0.0
 
-    def sincroniza(self, dir_atual):
+    def sincroniza(self, dir_atual, agora):
         """Ao entrar no modo V vindo de um giro ou do PARAR: herda o sentido atual."""
         self.dir = dir_atual
+        self.integral = 0.0
+        self.hist.clear()
+        self.t_mov = agora
 
     def _solta(self):
         GPIO.output(self.in1, GPIO.LOW)
@@ -244,15 +255,27 @@ class RodaVel:
         self.pwm.ChangeDutyCycle(0)
         self.duty = 0.0
 
-    def atualiza(self, agora, alvo, t_ultimo_tick):
-        """Aplica o alvo (m/s, com sinal). Retorna o sentido comandado da roda (vai para dir_d/dir_e).
-        t_ultimo_tick: instante do último pulso desta roda (só para saber se ela ainda gira)."""
-        girando = agora - t_ultimo_tick < T_PARADA
+    def _mede(self, agora, ticks):
+        """Atualiza v_med (m/s, sem sinal) e diz se a roda está girando (pulso nos últimos T_PARADA)."""
+        if ticks != self.ult_ticks:
+            self.t_mov = agora
+            self.ult_ticks = ticks
+        self.hist.append((agora, ticks))
+        while len(self.hist) > 2 and agora - self.hist[0][0] > JANELA_V:
+            self.hist.popleft()
+        dt = self.hist[-1][0] - self.hist[0][0]
+        self.v_med = abs(self.hist[-1][1] - self.hist[0][1]) * M_POR_TICK / dt if dt > 0.1 else 0.0
+        return agora - self.t_mov < T_PARADA
+
+    def atualiza(self, agora, dt, alvo, ticks):
+        """Aplica o alvo (m/s, com sinal). Retorna o sentido comandado da roda (vai para dir_d/dir_e)."""
+        girando = self._mede(agora, ticks)
         sinal = 0 if abs(alvo) < V_MIN_RODA else (1 if alvo > 0 else -1)
 
         if sinal == 0 or (self.dir != 0 and sinal != self.dir):
             # Parar ou inverter: solta, e só libera o sentido quando a roda parou de fato.
             self._solta()
+            self.integral = 0.0
             if not girando:
                 self.dir = 0
             return self.dir
@@ -260,15 +283,21 @@ class RodaVel:
         if self.dir == 0:                       # partindo do repouso
             self.dir = sinal
             self.fim_chute = agora + T_CHUTE
+            self.integral = 0.0
         elif not girando and agora > self.fim_chute + 0.3:
             self.fim_chute = agora + T_CHUTE    # travou no meio do caminho: novo chute
 
         GPIO.output(self.in1, GPIO.HIGH if sinal > 0 else GPIO.LOW)
         GPIO.output(self.in2, GPIO.LOW if sinal > 0 else GPIO.HIGH)
-        duty = interp_tabela(self.tab[sinal], abs(alvo))
+        ff = interp_tabela(self.tab[sinal], abs(alvo))
         if agora < self.fim_chute:
-            duty = max(duty, self.chute[sinal])
-        self.duty = min(PWM_MAX_V, duty)
+            duty = max(ff, self.chute[sinal])
+        else:
+            # Fora do chute: tabela + integral do erro de velocidade, com limite (anti-windup).
+            erro = abs(alvo) - self.v_med
+            self.integral = max(-MAX_I_V, min(MAX_I_V, self.integral + KI_V * erro * dt))
+            duty = ff + self.integral
+        self.duty = max(0.0, min(PWM_MAX_V, duty))
         self.pwm.ChangeDutyCycle(self.duty)
         return self.dir
 
@@ -290,6 +319,7 @@ ultimo_estado = "PARAR"
 t_estado = 0.0
 tempo_ultimo_msg = time.monotonic()
 alvo_e = alvo_d = 0.0
+ultimo_t_vel = time.monotonic()
 ultimo_log_vel = 0.0
 
 print("=" * 60)
@@ -325,18 +355,22 @@ try:
         # 2. Troca de estado
         if estado_atual != ultimo_estado:
             if estado_atual == "VEL":
-                roda_d.sincroniza(dir_d)
-                roda_e.sincroniza(dir_e)
+                roda_d.sincroniza(dir_d, agora)
+                roda_e.sincroniza(dir_e, agora)
+                ultimo_t_vel = agora
             t_estado = agora
             ultimo_estado = estado_atual
 
         # 3. Motores
         if estado_atual == "VEL":
-            dir_d = roda_d.atualiza(agora, alvo_d, t_tick_d)
-            dir_e = roda_e.atualiza(agora, alvo_e, t_tick_e)
+            dt_vel = max(0.0, agora - ultimo_t_vel)
+            ultimo_t_vel = agora
+            dir_d = roda_d.atualiza(agora, dt_vel, alvo_d, ticks_d)
+            dir_e = roda_e.atualiza(agora, dt_vel, alvo_e, ticks_e)
             if agora - ultimo_log_vel >= 0.5:
                 ultimo_log_vel = agora
-                print(f"[VEL] alvo E={alvo_e:+.2f} D={alvo_d:+.2f} m/s | PWM E={roda_e.duty:.0f}% D={roda_d.duty:.0f}%")
+                print(f"[VEL] alvo E={alvo_e:+.2f} D={alvo_d:+.2f} | med E={roda_e.v_med:.2f} D={roda_d.v_med:.2f} m/s "
+                      f"| PWM E={roda_e.duty:.0f}% D={roda_d.duty:.0f}% | I E={roda_e.integral:+.1f} D={roda_d.integral:+.1f}")
         elif estado_atual == "ESQUERDA":
             girar(agora, 1)
         elif estado_atual == "DIREITA":
