@@ -18,7 +18,7 @@ navega até um ponto com o **Nav2**. O processamento é dividido em duas partes:
 | `src/lora_robot/lora_robot/` | Nós: `bridge_node` (comando e odometria), `filtro_node` (scan de 180°), `teleop_node` (teclado) |
 | `src/lora_robot/launch/` | `bringup`, `cartographer` e `navegacao` |
 | `src/lora_robot/config/` | Cartographer (`lora_2d.lua`), Nav2 (`nav2_params.yaml`) e RViz2 |
-| `src/ldlidar_sl_ros2/` | Driver do LiDAR LD14P |
+| `src/ldlidar_sl_ros2/` | Driver do LiDAR LD14P, da LDROBOT, com 3 ajustes (ver [Driver do LiDAR](#driver-do-lidar)) |
 | `mapa_corredor.*` | Mapa salvo de exemplo, usado pelo modo `localizacao` |
 
 ## Requisitos
@@ -154,3 +154,17 @@ rviz2 -d /opt/ros/humble/share/nav2_bringup/rviz/nav2_default_view.rviz
 | `/cmd_vel` | `teleop_node` ou Nav2 |
 
 Zerar a odometria: `ros2 service call /reset_odom std_srvs/srv/Empty`.
+
+## Driver do LiDAR
+
+O driver em `src/ldlidar_sl_ros2/` é uma cópia do repositório oficial da LDROBOT, sob licença MIT:
+[ldrobotSensorTeam/ldlidar_sl_ros2](https://github.com/ldrobotSensorTeam/ldlidar_sl_ros2)
+(commit [`d70802a`](https://github.com/ldrobotSensorTeam/ldlidar_sl_ros2/commit/d70802ac5d46e4e02c8318b2769f508f0f86172e)).
+
+Diferenças em relação ao original:
+
+| Arquivo | Mudança | Motivo |
+|---|---|---|
+| `launch/ld14p.launch.py` | `port_name`: `/dev/ttyUSB0` → `/tmp/ttyLiDAR` | O LiDAR fica no Pi e chega ao notebook pelo túnel `socat` |
+| `launch/ld14p.launch.py` | TF `base_link -> base_laser`: `0 0 0.18 0 0 0` → `0.18 0 0.18 3.1416 0 0` | Posição do LiDAR no LORA: 18 cm à frente do eixo e girado 180° |
+| `ldlidar_driver/src/log_module.cpp` | `#include <pthread.h>` | Corrige a compilação no Ubuntu 22.04 |
